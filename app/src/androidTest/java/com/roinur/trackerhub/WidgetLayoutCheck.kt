@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Bundle
 import android.util.SizeF
 import android.view.View
+import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.RemoteViews
 import android.widget.TextView
@@ -40,23 +41,46 @@ class WidgetLayoutCheck : Instrumentation() {
         val provider = CounterWidgetProvider.Companion
         val method = provider.javaClass.declaredMethods.single { it.name == "buildRemoteViews" }.apply { isAccessible = true }
         val density = context.resources.displayMetrics.density
-        for ((width, height) in listOf(48 to 48, 65 to 70, 52 to 88, 48 to 130, 84 to 48, 138 to 55, 180 to 170, 280 to 210)) {
+        val sizes = listOf(48 to 48, 65 to 70, 52 to 88, 48 to 130, 84 to 48, 138 to 55,
+            180 to 170, 160 to 280, 280 to 130, 280 to 210)
+        val counterStates = listOf(
+            counter.copy(dailyCounts = emptyMap()),
+            counter.copy(mode = CounterMode.CUMULATIVE, dailyCounts = emptyMap()),
+            counter.copy(mode = CounterMode.CUMULATIVE, dailyCounts = mapOf(today.toString() to 1))
+        )
+        for ((width, height) in sizes) {
             val size = SizeF(width.toFloat(), height.toFloat())
-            val options = Bundle().apply {
-                putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, width)
-                putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, height)
-                if (Build.VERSION.SDK_INT >= 31) putParcelableArrayList(AppWidgetManager.OPTION_APPWIDGET_SIZES, arrayListOf(size))
-            }
-            val remote = method.invoke(provider, context, 7, counter, today, options) as RemoteViews
-            val host = FrameLayout(context)
-            val widget = remote.apply(context, host)
-            host.addView(widget, FrameLayout.LayoutParams(-1, -1))
             val w = (width * density).roundToInt()
             val h = (height * density).roundToInt()
-            host.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY))
-            host.layout(0, 0, w, h)
+            fun render(item: CounterItem): FrameLayout {
+                val options = Bundle().apply {
+                    putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, width)
+                    putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, height)
+                    if (Build.VERSION.SDK_INT >= 31) putParcelableArrayList(AppWidgetManager.OPTION_APPWIDGET_SIZES, arrayListOf(size))
+                }
+                val remote = method.invoke(provider, context, 7, item, today, options) as RemoteViews
+                val host = FrameLayout(context)
+                host.addView(remote.apply(context, host), FrameLayout.LayoutParams(-1, -1))
+                host.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY))
+                host.layout(0, 0, w, h)
+                return host
+            }
+
+            val host = render(counter)
+            for (state in listOf(host) + counterStates.map(::render)) {
+                val plus = state.findViewById<View>(R.id.widget_btn_plus)
+                val row = plus.parent as ViewGroup
+                val isRtl = row.layoutDirection == View.LAYOUT_DIRECTION_RTL
+                val edgeGap = if (isRtl) plus.left - row.paddingLeft else row.width - row.paddingRight - plus.right
+                check(edgeGap == 0) { "$size plus button is $edgeGap px from the trailing edge" }
+                val subvalue = state.findViewById<View>(R.id.widget_subvalue)
+                if (subvalue.parent === row && subvalue.visibility == View.VISIBLE) {
+                    val gap = if (isRtl) subvalue.left - plus.right else plus.left - subvalue.right
+                    check(gap >= 0) { "$size status label overlaps the plus button" }
+                }
+            }
             for (id in listOf(R.id.widget_title, R.id.widget_value, R.id.widget_subvalue, R.id.widget_btn_plus)) {
-                val view = widget.findViewById<View>(id)
+                val view = host.findViewById<View>(id)
                 val bounds = Rect(0, 0, view.width, view.height)
                 host.offsetDescendantRectToMyCoords(view, bounds)
                 val label = context.resources.getResourceEntryName(id)
