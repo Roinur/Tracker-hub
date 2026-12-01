@@ -204,7 +204,7 @@ private val trackerApps = listOf(
         shortName = "Stock",
         assetName = "apks/stock_tracker.apk",
         fileName = "Stock-Tracker-1.5-dev.apk",
-        packageCandidates = listOf("com.example.stocktracker", "com.example.saucestocktracker.dev", "com.example.saucestocktracker"),
+        packageCandidates = listOf("com.roinur.stocktracker", "com.example.stocktracker", "com.example.saucestocktracker.dev", "com.example.saucestocktracker"),
         iconRes = R.drawable.hub_stock_icon,
         accent = Color(0xFF4267D9),
         summary = "Portfölj, bevakningar, fonder och transaktioner.",
@@ -216,7 +216,8 @@ private val trackerApps = listOf(
             "Diagram och portföljöversikt",
             "CSV och lokal lagring"
         ),
-        apkSize = "16.8 MB"
+        apkSize = "16.8 MB",
+        githubUrl = "https://github.com/Roinur/Stock-tracker"
     ),
     TrackerAppInfo(
         name = "Book Tracker",
