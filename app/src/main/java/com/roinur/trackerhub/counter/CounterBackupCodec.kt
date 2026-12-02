@@ -34,7 +34,7 @@ object CounterBackupCodec {
     const val SUPPORTED_FORMAT_VERSION = 3
     const val JSON_BACKUP_FORMAT = "trackerhub-backup"
     const val JSON_BACKUP_SCHEMA_VERSION = 1
-    private const val TRACKERHUB_EXPORT_APP_VERSION = "1.0"
+    private const val TRACKERHUB_EXPORT_APP_VERSION = "1.1"
     private const val EXPORT_APP_VERSION = "16.3.0"
     private const val EXPORT_BUILD_NUMBER = "232"
     private const val EXPORT_PREF_DB_VERSION = 1500
@@ -70,6 +70,13 @@ object CounterBackupCodec {
         LEGACY_ZIP
     }
 
+    data class OverviewBackupPreferences(
+        val enabledMetrics: Set<String> = emptySet(),
+        val pinnedCounterIds: Set<String> = emptySet(),
+        val savedRelations: List<String> = emptyList(),
+        val relationWindow: String = "DAYS_90"
+    )
+
     data class BackupInspectionResult(
         val formatVersion: Int,
         val generationId: String?,
@@ -84,7 +91,8 @@ object CounterBackupCodec {
         val totalCountSum: Long,
         val warnings: List<String>,
         val metadata: BackupCompatibilityMetadata,
-        val sourceFormat: BackupSourceFormat = BackupSourceFormat.LEGACY_ZIP
+        val sourceFormat: BackupSourceFormat = BackupSourceFormat.LEGACY_ZIP,
+        val overviewPreferences: OverviewBackupPreferences? = null
     )
 
     data class BackupExportSummary(
@@ -128,14 +136,16 @@ object CounterBackupCodec {
     fun exportJsonToBytes(
         counters: List<CounterItem>,
         clock: Clock = Clock.systemDefaultZone(),
-        generationId: String = UUID.randomUUID().toString()
+        generationId: String = UUID.randomUUID().toString(),
+        overviewPreferences: OverviewBackupPreferences? = null
     ): Pair<ByteArray, BackupExportSummary> {
         val baos = ByteArrayOutputStream()
         val summary = exportJson(
             counters = counters,
             output = baos,
             clock = clock,
-            generationId = generationId
+            generationId = generationId,
+            overviewPreferences = overviewPreferences
         )
         val bytes = baos.toByteArray()
         return bytes to summary.copy(archiveBytes = bytes.size)
@@ -145,7 +155,8 @@ object CounterBackupCodec {
         counters: List<CounterItem>,
         output: OutputStream,
         clock: Clock = Clock.systemDefaultZone(),
-        generationId: String = UUID.randomUUID().toString()
+        generationId: String = UUID.randomUUID().toString(),
+        overviewPreferences: OverviewBackupPreferences? = null
     ): BackupExportSummary {
         val createdAtIso = DateTimeFormatter.ISO_INSTANT.format(clock.instant())
         val sb = StringBuilder(512)
@@ -164,7 +175,29 @@ object CounterBackupCodec {
             if (index > 0) sb.append(',')
             CounterJsonCodec.encodeCounter(sb, counter)
         }
-        sb.append("]}")
+        sb.append(']')
+        if (overviewPreferences != null) {
+            sb.append(",\"overviewPreferences\":{")
+            sb.append("\"enabledMetrics\":[")
+            overviewPreferences.enabledMetrics.sorted().forEachIndexed { i, key ->
+                if (i > 0) sb.append(',')
+                CounterJsonCodec.appendJsonString(sb, key)
+            }
+            sb.append("],\"pinnedCounterIds\":[")
+            overviewPreferences.pinnedCounterIds.sorted().forEachIndexed { i, id ->
+                if (i > 0) sb.append(',')
+                CounterJsonCodec.appendJsonString(sb, id)
+            }
+            sb.append("],\"savedRelations\":[")
+            overviewPreferences.savedRelations.distinct().forEachIndexed { i, pair ->
+                if (i > 0) sb.append(',')
+                CounterJsonCodec.appendJsonString(sb, pair)
+            }
+            sb.append("],\"relationWindow\":")
+            CounterJsonCodec.appendJsonString(sb, overviewPreferences.relationWindow)
+            sb.append('}')
+        }
+        sb.append('}')
         val bytes = sb.toString().toByteArray(Charsets.UTF_8)
         output.write(bytes)
         output.flush()
@@ -259,6 +292,30 @@ object CounterBackupCodec {
         val totalEvents = finalCounters.sumOf { it.events.size }
         val totalActiveDays = finalCounters.sumOf { c -> c.dailyCounts.values.count { it != 0 } }
         val totalCountSum = finalCounters.sumOf { c -> c.dailyCounts.values.sumOf { it.toLong() } }
+        val overviewPreferences = (root["overviewPreferences"] as? Map<*, *>)?.let { prefMap ->
+            val enabledMetrics = (prefMap["enabledMetrics"] as? List<*>)
+                ?.mapNotNull { (it as? String)?.trim()?.takeIf { s -> s.isNotEmpty() } }
+                ?.toSet()
+                ?: emptySet()
+            val pinnedCounterIds = (prefMap["pinnedCounterIds"] as? List<*>)
+                ?.mapNotNull { (it as? String)?.trim()?.takeIf { s -> s.isNotEmpty() } }
+                ?.toSet()
+                ?: emptySet()
+            val savedRelations = (prefMap["savedRelations"] as? List<*>)
+                ?.mapNotNull { (it as? String)?.trim()?.takeIf { s -> s.contains('|') } }
+                ?.distinct()
+                ?: emptyList()
+            val relationWindow = (prefMap["relationWindow"] as? String)
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: "DAYS_90"
+            OverviewBackupPreferences(
+                enabledMetrics = enabledMetrics,
+                pinnedCounterIds = pinnedCounterIds,
+                savedRelations = savedRelations,
+                relationWindow = relationWindow
+            )
+        }
 
         return BackupInspectionResult(
             formatVersion = schemaVersion,
@@ -274,7 +331,8 @@ object CounterBackupCodec {
             totalCountSum = totalCountSum,
             warnings = emptyList(),
             metadata = BackupCompatibilityMetadata(timestampedEventsPreserved = totalEvents),
-            sourceFormat = BackupSourceFormat.TRACKERHUB_JSON
+            sourceFormat = BackupSourceFormat.TRACKERHUB_JSON,
+            overviewPreferences = overviewPreferences
         )
     }
 

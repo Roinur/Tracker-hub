@@ -120,6 +120,17 @@ fun ImportPreviewDialog(
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.Medium
                         )
+                        inspection.overviewPreferences?.let { prefs ->
+                            Text(
+                                text = tr(
+                                    isSwedish,
+                                    "Innehåller även Översiktsval (${prefs.enabledMetrics.size} mätvärden, ${prefs.savedRelations.size} sparade relationer)",
+                                    "Also includes Overview choices (${prefs.enabledMetrics.size} metrics, ${prefs.savedRelations.size} saved relations)"
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 }
 

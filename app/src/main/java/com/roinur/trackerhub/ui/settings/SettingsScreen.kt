@@ -1,6 +1,7 @@
 package com.roinur.trackerhub.ui.settings
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
@@ -11,6 +12,8 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,6 +33,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -39,15 +43,21 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -58,6 +68,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.pm.PackageInfoCompat
 import com.roinur.trackerhub.R
+import com.roinur.trackerhub.backup.PROCEDURAL_BACKUP_CURRENT_FILENAME
+import com.roinur.trackerhub.backup.TrackerBackupQueue
+import com.roinur.trackerhub.backup.TrackerHubBackupStore
 import com.roinur.trackerhub.counter.CounterRepository
 import com.roinur.trackerhub.settings.AccentMode
 import com.roinur.trackerhub.settings.AppLanguage
@@ -70,6 +83,7 @@ import com.roinur.trackerhub.ui.accentColorForMode
 import com.roinur.trackerhub.ui.counterAccentColor
 import com.roinur.trackerhub.ui.tr
 import com.roinur.trackerhub.widget.CounterWidgetProvider
+import java.io.File
 
 private data class AppVersionInfo(
     val versionName: String,
@@ -108,6 +122,11 @@ fun SettingsScreen(
     onExtraDarkChange: (Boolean) -> Unit,
     onStartTabChange: (StartTab) -> Unit,
     onLanguageChange: (AppLanguage) -> Unit,
+    onSauceTrackerEnabledChange: (Boolean) -> Unit,
+    onDriveRestore: (String) -> Unit,
+    onRestoreLocalBackup: (File) -> Unit,
+    onChooseLocalBackupFolder: () -> Unit,
+    onDisableLocalBackupFolder: () -> Unit,
     onExportBackup: () -> Unit,
     onImportBackup: () -> Unit,
     onOpenCountersTab: () -> Unit
@@ -115,8 +134,22 @@ fun SettingsScreen(
     val isSwedish = LocalIsSwedish.current
     val context = LocalContext.current
     val storeState by counterRepository.state.collectAsState()
+    val queueStatus by TrackerBackupQueue.status.collectAsState()
+    val backupStore = remember(context) { TrackerHubBackupStore(context) }
+    var backupFolderRevision by remember { mutableIntStateOf(0) }
+    var showLocalVersionsDialog by remember { mutableStateOf(false) }
+    DisposableEffect(context) {
+        val prefs = context.applicationContext.getSharedPreferences("trackerhub_backup_location", Context.MODE_PRIVATE)
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ -> backupFolderRevision++ }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        onDispose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
+    val hasExternalBackupFolder = remember(backupFolderRevision) { backupStore.folder != null }
+    val localBackupFiles = remember(queueStatus.revision, backupFolderRevision) { backupStore.available() }
     val versionInfo = remember(context) { readAppVersionInfo(context) }
     val pinSupported = remember(context) { CounterWidgetProvider.isPinWidgetSupported(context) }
+    var versionTapCount by remember { mutableIntStateOf(0) }
+    var lastVersionTapMs by remember { mutableLongStateOf(0L) }
 
     val countersCount = storeState.counters.size
     val totalActiveDays = remember(storeState.counters) {
@@ -143,7 +176,7 @@ fun SettingsScreen(
             SettingsCategory.APPEARANCE ->
                 "språk language svenska english tema theme system ljust mörkt dark light accentfärg accent bakgrund extra mörkt startsida start appar apps räknare counters"
             SettingsCategory.BACKUP ->
-                "säkerhetskopia backup exportera export importera import json zip manifest hive dc återställ restore slå ihop merge ersätt replace lokal"
+                "säkerhetskopia backup google drive molnbackup cloud automatisk mapp versioner exportera export importera import json zip manifest hive dc återställ restore slå ihop merge ersätt replace lokal"
             SettingsCategory.WIDGETS ->
                 "widget hemskärm home uppdatera refresh lägg till pin storlek midnatt midnight nollställning guide"
             SettingsCategory.ABOUT ->
@@ -224,8 +257,8 @@ fun SettingsScreen(
                             SettingsCategory.BACKUP -> {
                                 tr(
                                     isSwedish,
-                                    "$countersCount räknare · $totalActiveDays aktiva dagar · JSON & ZIP-import",
-                                    "$countersCount counters · $totalActiveDays active days · JSON & ZIP import"
+                                    "$countersCount räknare · Google Drive & 5 lokala versioner",
+                                    "$countersCount counters · Google Drive & 5 local versions"
                                 )
                             }
                             SettingsCategory.WIDGETS -> {
@@ -413,6 +446,123 @@ fun SettingsScreen(
                 }
 
                 if (shownCategoryVisible(SettingsCategory.BACKUP)) {
+                    item(key = "backup-drive") {
+                        SettingsOptionSection(
+                            category = SettingsCategory.BACKUP,
+                            title = tr("Google Drive-molnbackup", "Google Drive cloud backup"),
+                            terms = "google drive molnbackup cloud konto synk sync wifi återställ restore",
+                            active = shownCategory,
+                            query = query
+                        ) {
+                            DriveBackupSettings(
+                                allowed = !backupState.busy,
+                                onRestore = onDriveRestore
+                            )
+                        }
+                    }
+
+                    item(key = "backup-auto-local") {
+                        SettingsOptionSection(
+                            category = SettingsCategory.BACKUP,
+                            title = tr("Automatisk lokal backup", "Automatic local backup"),
+                            terms = "automatisk lokal backup versioner mapp folder 5 versioner tidigare återställ",
+                            active = shownCategory,
+                            query = query
+                        ) {
+                            val latestLocalFile = remember(localBackupFiles) {
+                                localBackupFiles.firstOrNull { it.name == PROCEDURAL_BACKUP_CURRENT_FILENAME }
+                            }
+                            val latestLocalLabel = remember(latestLocalFile?.lastModified(), isSwedish) {
+                                latestLocalFile?.lastModified()?.takeIf { it > 0L }?.let { formatEpochTimestampSv(it) }
+                                    ?: tr(isSwedish, "Ingen automatisk backup ännu", "No automatic backup yet")
+                            }
+                            Text(
+                                text = tr(
+                                    "Sparar automatiskt upp till 5 kontrollerade versioner i appens lagring vid varje ändring. Kan även speglas till en extern mapp på enheten (mapp: Tracker Hub).",
+                                    "Automatically keeps up to 5 verified versions in app storage after every change. Can also mirror to an external folder on your device (folder: Tracker Hub)."
+                                ),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+
+                            SettingsKeyValueRow(
+                                label = tr("Senaste automatiska", "Latest automatic"),
+                                value = latestLocalLabel
+                            )
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                            SettingsKeyValueRow(
+                                label = tr("Sparade versioner", "Saved versions"),
+                                value = "${localBackupFiles.size}"
+                            )
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                            SettingsKeyValueRow(
+                                label = tr("Extern backupmapp", "External backup folder"),
+                                value = if (hasExternalBackupFolder) {
+                                    tr("Kopplad (Tracker Hub)", "Linked (Tracker Hub)")
+                                } else {
+                                    tr("Ej vald", "Not set")
+                                }
+                            )
+
+                            queueStatus.error?.let { err ->
+                                Text(
+                                    text = err,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
+
+                            if (localBackupFiles.isEmpty()) {
+                                SettingsActionButton(
+                                    onClick = { TrackerBackupQueue.request(context) },
+                                    enabled = !backupState.busy,
+                                    primary = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(tr("Skapa lokal backup nu", "Create local backup now"))
+                                }
+                            } else {
+                                SettingsActionButton(
+                                    onClick = { showLocalVersionsDialog = true },
+                                    enabled = !backupState.busy,
+                                    primary = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        tr(
+                                            "Tidigare versioner (${localBackupFiles.size})",
+                                            "Previous versions (${localBackupFiles.size})"
+                                        )
+                                    )
+                                }
+                            }
+
+                            SettingsActionButton(
+                                onClick = onChooseLocalBackupFolder,
+                                enabled = !backupState.busy,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    if (hasExternalBackupFolder) {
+                                        tr("Byt extern backupmapp", "Change external backup folder")
+                                    } else {
+                                        tr("Välj extern backupmapp", "Choose external backup folder")
+                                    }
+                                )
+                            }
+
+                            if (hasExternalBackupFolder) {
+                                SettingsActionButton(
+                                    onClick = onDisableLocalBackupFolder,
+                                    enabled = !backupState.busy,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(tr("Koppla bort extern mapp", "Unlink external folder"))
+                                }
+                            }
+                        }
+                    }
+
                     item(key = "backup-actions") {
                             SettingsOptionSection(
                                 category = SettingsCategory.BACKUP,
@@ -423,8 +573,8 @@ fun SettingsScreen(
                             ) {
                                 Text(
                                     text = tr(
-                                        "Exportera och importera räknare i Tracker Hubs eget JSON-format (inklusive klockslag och exkluderade dagar). Stöder även import av tidigare .zip-arkiv.",
-                                        "Export and import counters in Tracker Hub's native JSON format (including timestamps and excluded days). Also supports importing legacy .zip archives."
+                                        "Exportera och importera räknare, sparade relationer och Översiktsval i Tracker Hubs JSON-format (inklusive klockslag och exkluderade dagar). Stöder även import av tidigare .zip-arkiv.",
+                                        "Export and import counters, saved relations, and Overview choices in Tracker Hub's JSON format (including timestamps and excluded days). Also supports importing legacy .zip archives."
                                     ),
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -764,11 +914,90 @@ fun SettingsScreen(
                             active = shownCategory,
                             query = query
                         ) {
-                            SettingsKeyValueRow("Version", versionInfo.versionName)
+                            SettingsKeyValueRow(
+                                label = "Version",
+                                value = versionInfo.versionName,
+                                onClick = {
+                                    if (settings.sauceTrackerEnabled) return@SettingsKeyValueRow
+                                    val now = System.currentTimeMillis()
+                                    val nextCount = if (now - lastVersionTapMs > 2500L) 1 else versionTapCount + 1
+                                    lastVersionTapMs = now
+                                    if (nextCount >= 5) {
+                                        versionTapCount = 0
+                                        onSauceTrackerEnabledChange(true)
+                                        Toast.makeText(
+                                            context,
+                                            tr(isSwedish, "Sauce Tracker aktiverad.", "Sauce Tracker enabled."),
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    } else {
+                                        versionTapCount = nextCount
+                                        val remaining = 5 - nextCount
+                                        if (remaining <= 2) {
+                                            Toast.makeText(
+                                                context,
+                                                if (isSwedish) "$remaining tryck kvar…" else "$remaining taps left…",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                    }
+                                }
+                            )
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
                             SettingsKeyValueRow(tr("Bygge", "Build"), versionInfo.versionCode.toString())
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
                             SettingsKeyValueRow(tr("Paket", "Package"), versionInfo.packageName)
+                        }
+                    }
+
+                    if (settings.sauceTrackerEnabled) {
+                        item(key = "about-sauce-tracker") {
+                            SettingsOptionSection(
+                                category = SettingsCategory.ABOUT,
+                                title = "Sauce Tracker",
+                                terms = "sauce tracker nsfw dölj visa aktivera",
+                                active = shownCategory,
+                                query = query
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
+                                        Text(
+                                            text = tr("Visa Sauce Tracker", "Show Sauce Tracker"),
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        Text(
+                                            text = tr(
+                                                "Visas i Appar, Översikt och Relationer. Stänger du av krävs 5 tryck på versionsnumret igen.",
+                                                "Shown in Apps, Overview, and Relationships. Turning it off requires 5 taps on the version number again."
+                                            ),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    Switch(
+                                        checked = settings.sauceTrackerEnabled,
+                                        onCheckedChange = { enabled ->
+                                            versionTapCount = 0
+                                            onSauceTrackerEnabledChange(enabled)
+                                            if (!enabled) {
+                                                Toast.makeText(
+                                                    context,
+                                                    tr(isSwedish, "Sauce Tracker dold.", "Sauce Tracker hidden."),
+                                                    Toast.LENGTH_SHORT
+                                                ).show()
+                                            }
+                                        }
+                                    )
+                                }
+                            }
                         }
                     }
 
@@ -817,14 +1046,92 @@ fun SettingsScreen(
             }
         }
     }
+
+    if (showLocalVersionsDialog) {
+        AlertDialog(
+            onDismissRequest = { showLocalVersionsDialog = false },
+            title = { Text(tr("Tidigare lokala versioner", "Previous local versions")) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = tr(
+                            "Välj en version att förhandsgranska och återställa. En säkerhetskopia av nuvarande läge sparas alltid först.",
+                            "Choose a version to preview and restore. A safety snapshot of your current state is always saved first."
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    localBackupFiles.forEach { file ->
+                        val title = when {
+                            file.name == PROCEDURAL_BACKUP_CURRENT_FILENAME -> tr("Senaste version", "Latest version")
+                            file.name == "before_restore.json" -> tr("Före senaste återställning", "Before last restore")
+                            file.name.contains("_previous_") -> {
+                                val num = file.name.substringAfter("_previous_").substringBefore(".json")
+                                tr("Tidigare version $num", "Previous version $num")
+                            }
+                            else -> file.name
+                        }
+                        val timestamp = formatEpochTimestampSv(file.lastModified()) ?: file.name
+                        val sizeKb = ((file.length() + 512L) / 1024L).coerceAtLeast(1L)
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable {
+                                    showLocalVersionsDialog = false
+                                    onRestoreLocalBackup(file)
+                                },
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = title,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = "$timestamp · $sizeKb KB",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showLocalVersionsDialog = false }) {
+                    Text(tr("Stäng", "Close"))
+                }
+            }
+        )
+    }
 }
 
 @Composable
-private fun SettingsKeyValueRow(label: String, value: String) {
+private fun SettingsKeyValueRow(
+    label: String,
+    value: String,
+    onClick: (() -> Unit)? = null
+) {
+    val clickModifier = if (onClick != null) {
+        Modifier.clickable(
+            interactionSource = remember { MutableInteractionSource() },
+            indication = null,
+            onClick = onClick
+        )
+    } else {
+        Modifier
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 2.dp),
+            .then(clickModifier)
+            .padding(vertical = 4.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {

@@ -3,6 +3,9 @@ package com.roinur.trackerhub.settings
 import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
+import com.roinur.trackerhub.backup.TrackerBackupQueue
+import com.roinur.trackerhub.backup.TrackerHubBackupStore
+import com.roinur.trackerhub.backup.drive.DriveBackupSync
 import com.roinur.trackerhub.counter.CounterBackupCodec
 import com.roinur.trackerhub.counter.CounterRepository
 import com.roinur.trackerhub.widget.CounterWidgetProvider
@@ -16,6 +19,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 data class BackupToastMessage(
     val id: Long,
@@ -26,6 +30,7 @@ data class BackupFlowUiState(
     val busy: Boolean = false,
     val busyLabel: String? = null,
     val pendingImport: CounterBackupCodec.BackupInspectionResult? = null,
+    val pendingIsDriveRestore: Boolean = false,
     val selectedImportStrategy: CounterRepository.ImportStrategy = CounterRepository.ImportStrategy.MERGE_NON_DESTRUCTIVE,
     val errorMessage: String? = null,
     val toastMessage: BackupToastMessage? = null
@@ -52,10 +57,15 @@ class TrackerHubBackupViewModel(application: Application) : AndroidViewModel(app
             val result = withContext(Dispatchers.IO) {
                 runCatching {
                     val snapshotCounters = repository.currentSnapshot().counters
+                    val overviewPreferences = settingsRepository.current().toOverviewBackupPreferences()
                     val stream = appContext.contentResolver.openOutputStream(uri)
                         ?: throw IllegalStateException("Kunde inte öppna filen för skrivning.")
                     stream.use { out ->
-                        CounterBackupCodec.exportJson(counters = snapshotCounters, output = out)
+                        CounterBackupCodec.exportJson(
+                            counters = snapshotCounters,
+                            output = out,
+                            overviewPreferences = overviewPreferences
+                        )
                     }
                 }
             }
@@ -118,15 +128,94 @@ class TrackerHubBackupViewModel(application: Application) : AndroidViewModel(app
         }
     }
 
+    fun inspectLocalBackupFile(file: File) {
+        if (_uiState.value.busy) return
+        _uiState.update {
+            it.copy(
+                busy = true,
+                busyLabel = "Validerar lokal säkerhetskopia…",
+                errorMessage = null
+            )
+        }
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    CounterBackupCodec.inspectBackupBytes(file.readBytes())
+                }
+            }
+            result.onSuccess { inspected ->
+                _uiState.update {
+                    it.copy(
+                        busy = false,
+                        busyLabel = null,
+                        pendingImport = inspected,
+                        pendingIsDriveRestore = false,
+                        selectedImportStrategy = CounterRepository.ImportStrategy.REPLACE_ALL
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        busy = false,
+                        busyLabel = null,
+                        errorMessage = err.message ?: "Kunde inte läsa eller validera den lokala säkerhetskopian."
+                    )
+                }
+            }
+        }
+    }
+
+    fun inspectDriveRestorePayload(payload: String) {
+        if (_uiState.value.busy) return
+        _uiState.update {
+            it.copy(
+                busy = true,
+                busyLabel = "Validerar Drive-säkerhetskopia…",
+                errorMessage = null
+            )
+        }
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    CounterBackupCodec.inspectBackupBytes(payload.toByteArray(Charsets.UTF_8))
+                }
+            }
+            result.onSuccess { inspected ->
+                _uiState.update {
+                    it.copy(
+                        busy = false,
+                        busyLabel = null,
+                        pendingImport = inspected,
+                        pendingIsDriveRestore = true,
+                        selectedImportStrategy = CounterRepository.ImportStrategy.REPLACE_ALL
+                    )
+                }
+            }.onFailure { err ->
+                DriveBackupSync.clearPendingRestore()
+                _uiState.update {
+                    it.copy(
+                        busy = false,
+                        busyLabel = null,
+                        errorMessage = err.message ?: "Kunde inte läsa eller validera Drive-säkerhetskopian."
+                    )
+                }
+            }
+        }
+    }
+
     fun selectImportStrategy(strategy: CounterRepository.ImportStrategy) {
         _uiState.update { it.copy(selectedImportStrategy = strategy) }
     }
 
     fun dismissPendingImport() {
         if (_uiState.value.busy) return
+        if (_uiState.value.pendingIsDriveRestore) {
+            DriveBackupSync.clearPendingRestore()
+        }
         _uiState.update {
             it.copy(
                 pendingImport = null,
+                pendingIsDriveRestore = false,
                 selectedImportStrategy = CounterRepository.ImportStrategy.MERGE_NON_DESTRUCTIVE
             )
         }
@@ -137,17 +226,55 @@ class TrackerHubBackupViewModel(application: Application) : AndroidViewModel(app
         val inspected = current.pendingImport ?: return
         if (current.busy) return
         val strategy = current.selectedImportStrategy
+        val isDriveRestore = current.pendingIsDriveRestore
         _uiState.update {
             it.copy(
                 busy = true,
                 busyLabel = "Importerar räknare…",
                 pendingImport = null,
+                pendingIsDriveRestore = false,
                 errorMessage = null
             )
         }
         scope.launch {
             val result = withContext(Dispatchers.IO) {
-                runCatching { repository.importCounters(inspected.counters, strategy) }
+                runCatching {
+                    var appliedResult: CounterRepository.ImportApplyResult? = null
+                    TrackerBackupQueue.exclusive {
+                        val existingCounters = repository.currentSnapshot().counters
+                        val existingOverviewPrefs = settingsRepository.current().toOverviewBackupPreferences()
+                        if (existingCounters.isNotEmpty() || existingOverviewPrefs.savedRelations.isNotEmpty()) {
+                            runCatching {
+                                TrackerHubBackupStore(appContext).preserveBeforeRestore(
+                                    counters = existingCounters,
+                                    overviewPreferences = existingOverviewPrefs
+                                )
+                            }
+                        }
+                        if (isDriveRestore && strategy == CounterRepository.ImportStrategy.REPLACE_ALL) {
+                            DriveBackupSync.applyDriveRestore(
+                                context = appContext,
+                                restoredCounters = inspected.counters,
+                                restoredOverviewPreferences = inspected.overviewPreferences
+                            ) {
+                                appliedResult = repository.importCounters(inspected.counters, strategy)
+                                inspected.overviewPreferences?.let { prefs ->
+                                    settingsRepository.applyOverviewBackupPreferences(prefs, merge = false)
+                                }
+                            }
+                        } else {
+                            if (isDriveRestore) DriveBackupSync.clearPendingRestore()
+                            appliedResult = repository.importCounters(inspected.counters, strategy)
+                            inspected.overviewPreferences?.let { prefs ->
+                                settingsRepository.applyOverviewBackupPreferences(
+                                    imported = prefs,
+                                    merge = (strategy == CounterRepository.ImportStrategy.MERGE_NON_DESTRUCTIVE)
+                                )
+                            }
+                        }
+                    }
+                    requireNotNull(appliedResult)
+                }
             }
             result.onSuccess { applied ->
                 CounterWidgetProvider.updateAllWidgets(appContext)

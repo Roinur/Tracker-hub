@@ -1,6 +1,8 @@
 package com.roinur.trackerhub.counter
 
 import android.content.Context
+import com.roinur.trackerhub.backup.TrackerBackupQueue
+import com.roinur.trackerhub.backup.drive.DriveBackupSync
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -62,7 +64,8 @@ class AtomicFileCounterStorage(
 class CounterRepository(
     private val storage: CounterStorage,
     private val clockProvider: () -> Clock = { Clock.systemDefaultZone() },
-    private val idGenerator: () -> String = { UUID.randomUUID().toString() }
+    private val idGenerator: () -> String = { UUID.randomUUID().toString() },
+    private val onCommitted: () -> Unit = {}
 ) {
     private val lock = Any()
     private val _state: MutableStateFlow<CounterStoreState>
@@ -611,6 +614,7 @@ class CounterRepository(
         }
         storage.writeRaw(CounterJsonCodec.encode(upgraded))
         _state.value = upgraded
+        onCommitted()
     }
 
     companion object {
@@ -622,8 +626,13 @@ class CounterRepository(
 
         fun getInstance(context: Context): CounterRepository {
             return instance ?: synchronized(this) {
+                val app = context.applicationContext
                 instance ?: CounterRepository(
-                    storage = AtomicFileCounterStorage(File(context.applicationContext.filesDir, STORE_FILE_NAME))
+                    storage = AtomicFileCounterStorage(File(app.filesDir, STORE_FILE_NAME)),
+                    onCommitted = {
+                        TrackerBackupQueue.request(app)
+                        DriveBackupSync.enqueue(app)
+                    }
                 ).also { instance = it }
             }
         }

@@ -54,6 +54,7 @@ import com.roinur.trackerhub.settings.AccentMode
 import com.roinur.trackerhub.settings.ThemeMode
 
 internal enum class HubContentTab(val labelSv: String, val labelEn: String, val iconRes: Int) {
+    OVERVIEW("Översikt", "Overview", R.drawable.ic_nav_overview),
     APPS("Appar", "Apps", R.drawable.ic_nav_hub),
     COUNTERS("Räknare", "Counters", R.drawable.ic_nav_counter);
 
@@ -148,7 +149,7 @@ internal fun HubBottomBar(
     ) {
         BoxWithConstraints(
             Modifier
-                .fillMaxWidth(0.70f)
+                .fillMaxWidth(0.86f)
                 .height(46.dp)
                 .pointerInput(Unit) {
                     val velocity = VelocityTracker()
@@ -170,7 +171,7 @@ internal fun HubBottomBar(
                 .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.65f), RoundedCornerShape(24.dp))
                 .padding(3.dp)
         ) {
-            val segmentWidth = maxWidth / 2
+            val segmentWidth = maxWidth / HubContentTab.entries.size
             Box(
                 Modifier
                     .graphicsLayer { translationX = segmentWidth.toPx() * pagePosition() }

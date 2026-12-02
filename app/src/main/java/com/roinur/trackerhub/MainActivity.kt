@@ -74,9 +74,20 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
+import androidx.health.connect.client.PermissionController
 import androidx.lifecycle.ViewModelProvider
+import com.roinur.trackerhub.backup.TrackerBackupQueue
+import com.roinur.trackerhub.backup.TrackerHubBackupStore
+import com.roinur.trackerhub.backup.drive.DriveBackupSync
 import com.roinur.trackerhub.counter.CounterBackupCodec
 import com.roinur.trackerhub.counter.CounterRepository
+import com.roinur.trackerhub.overview.CompanionDataRepository
+import com.roinur.trackerhub.overview.HealthConnectAvailability
+import com.roinur.trackerhub.overview.HealthConnectStatus
+import com.roinur.trackerhub.overview.HealthConnectSync
+import com.roinur.trackerhub.overview.OverviewMetricId
+import com.roinur.trackerhub.overview.TrackerSourceId
+import com.roinur.trackerhub.settings.AppLanguage
 import com.roinur.trackerhub.settings.StartTab
 import com.roinur.trackerhub.settings.TrackerHubBackupViewModel
 import com.roinur.trackerhub.settings.TrackerHubSettingsRepository
@@ -85,6 +96,8 @@ import com.roinur.trackerhub.ui.HubBottomBar
 import com.roinur.trackerhub.ui.HubContentTab
 import com.roinur.trackerhub.ui.HubTopBar
 import com.roinur.trackerhub.ui.LocalIsSwedish
+import com.roinur.trackerhub.overview.LiveCompanionSync
+import com.roinur.trackerhub.ui.OverviewTabScreen
 import com.roinur.trackerhub.ui.TrackerHubTheme
 import com.roinur.trackerhub.ui.nextThemeMode
 import com.roinur.trackerhub.ui.tr
@@ -95,12 +108,17 @@ import com.roinur.trackerhub.ui.settings.SettingsScreen
 import com.roinur.trackerhub.updates.AppReleaseInfo
 import com.roinur.trackerhub.updates.AppUpdateChecker
 import com.roinur.trackerhub.widget.CounterWidgetProvider
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.Executors
+import kotlin.math.ceil
+import kotlin.math.floor
+import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
     private var resumeTick by mutableIntStateOf(0)
@@ -112,12 +130,15 @@ class MainActivity : ComponentActivity() {
         WindowCompat.setDecorFitsSystemWindows(window, true)
         if (savedInstanceState == null) consumeOpenCounterIntent(intent)
         val repository = CounterRepository.getInstance(this)
+        val companionRepository = CompanionDataRepository.getInstance(this)
         val settingsRepository = TrackerHubSettingsRepository.getInstance(this)
         val backupViewModel = ViewModelProvider(this)[TrackerHubBackupViewModel::class.java]
+        DriveBackupSync.syncSchedule(this)
 
         setContent {
             TrackerHubApp(
                 repository = repository,
+                companionRepository = companionRepository,
                 settingsRepository = settingsRepository,
                 backupViewModel = backupViewModel,
                 resumeTick = resumeTick,
@@ -165,7 +186,7 @@ private sealed interface HubScene {
 private data class TrackerAppInfo(
     val name: String,
     val shortName: String,
-    val assetName: String,
+    val assetName: String?,
     val fileName: String,
     val packageCandidates: List<String>,
     val iconRes: Int,
@@ -184,7 +205,7 @@ private val trackerApps = listOf(
         shortName = "Sauce",
         assetName = "apks/sauce_tracker.apk",
         fileName = "Sauce-Tracker-1.5.apk",
-        packageCandidates = listOf("com.roinur.saucetracker", "com.roinur.saucetracker.rewrite", "com.example.saucetracker", "com.example.saucetracker.openclaw"),
+        packageCandidates = listOf("com.roinur.saucetracker", "com.example.saucetracker", "com.example.saucetracker.openclaw"),
         iconRes = R.drawable.hub_sauce_icon,
         accent = Color(0xFF176B5B),
         summary = "Bibliotek, taggar, läsare och sparade gallerier.",
@@ -202,8 +223,8 @@ private val trackerApps = listOf(
     TrackerAppInfo(
         name = "Stock Tracker",
         shortName = "Stock",
-        assetName = "apks/stock_tracker.apk",
-        fileName = "Stock-Tracker-1.5-dev.apk",
+        assetName = null,
+        fileName = "Stock-Tracker.apk",
         packageCandidates = listOf("com.roinur.stocktracker", "com.example.stocktracker", "com.example.saucestocktracker.dev", "com.example.saucestocktracker"),
         iconRes = R.drawable.hub_stock_icon,
         accent = Color(0xFF4267D9),
@@ -276,6 +297,7 @@ private val trackerApps = listOf(
 @Composable
 private fun TrackerHubApp(
     repository: CounterRepository,
+    companionRepository: CompanionDataRepository,
     settingsRepository: TrackerHubSettingsRepository,
     backupViewModel: TrackerHubBackupViewModel,
     resumeTick: Int,
@@ -287,10 +309,12 @@ private fun TrackerHubApp(
     val settings by settingsRepository.state.collectAsState()
     val counterState by repository.state.collectAsState()
     val backupState by backupViewModel.uiState.collectAsState()
+    var overviewSyncBusy by remember { mutableStateOf(false) }
 
     val initialTab = remember {
         when {
             requestedCounterId != null -> HubContentTab.COUNTERS
+            settingsRepository.current().startTab == StartTab.OVERVIEW -> HubContentTab.OVERVIEW
             settingsRepository.current().startTab == StartTab.COUNTERS -> HubContentTab.COUNTERS
             else -> HubContentTab.APPS
         }
@@ -321,6 +345,86 @@ private fun TrackerHubApp(
         if (uri != null) backupViewModel.inspectImportUri(uri)
     }
 
+    fun syncFolderUri(treeUri: Uri, showToast: Boolean) {
+        if (overviewSyncBusy) return
+        scope.launch {
+            overviewSyncBusy = true
+            val result = runCatching {
+                withContext(Dispatchers.IO) {
+                    companionRepository.syncFromBackupFolder(context, treeUri)
+                }
+            }.getOrNull()
+            overviewSyncBusy = false
+            if (showToast) {
+                val msg = if (result != null && result.syncedSources.isNotEmpty()) {
+                    val names = result.syncedSources.joinToString(", ") { it.labelSv }
+                    "Synkade: $names"
+                } else {
+                    "Hittade inga tracker-backuper i vald mapp."
+                }
+                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    val companionImportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null && !overviewSyncBusy) {
+            scope.launch {
+                overviewSyncBusy = true
+                val imported = runCatching {
+                    withContext(Dispatchers.IO) {
+                        companionRepository.importFromUri(context, uri)
+                    }
+                }.getOrNull()
+                overviewSyncBusy = false
+                val msg = if (imported != null) {
+                    "${imported.source.labelSv}: ${imported.activeDaysCount} dagar inlästa"
+                } else {
+                    "Kunde inte känna igen filen som en tracker-backup (.json / .zip)."
+                }
+                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    val backupFolderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    treeUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+            settingsRepository.setOverviewBackupTreeUri(treeUri.toString())
+            syncFolderUri(treeUri, showToast = true)
+        }
+    }
+
+    val localBackupFolderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    treeUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            }
+            TrackerHubBackupStore(context).folder = treeUri.toString()
+            TrackerBackupQueue.request(context)
+            val swedish = AppLanguage.isSwedish(settingsRepository.current().language)
+            Toast.makeText(
+                context,
+                if (swedish) "Extern backupmapp kopplad (sparar i Tracker Hub)." else "External backup folder linked (saving under Tracker Hub).",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
     val launchExport: () -> Unit = {
         if (!backupState.busy) {
             exportLauncher.launch(CounterBackupCodec.suggestedJsonFileName())
@@ -330,6 +434,111 @@ private fun TrackerHubApp(
     val launchImport: () -> Unit = {
         if (!backupState.busy) {
             importLauncher.launch(arrayOf("application/json", "application/zip", "application/octet-stream", "*/*"))
+        }
+    }
+
+    val launchCompanionImport: () -> Unit = {
+        if (!overviewSyncBusy) {
+            companionImportLauncher.launch(arrayOf("application/json", "application/zip", "application/octet-stream", "*/*"))
+        }
+    }
+
+    var liveRefresh by remember { mutableIntStateOf(0) }
+    var healthConnectStatus by remember {
+        mutableStateOf(HealthConnectStatus(HealthConnectSync.availability(context)))
+    }
+
+    fun ensureDefaultHealthMetricsEnabled() {
+        val current = settingsRepository.current().overviewEnabledMetrics
+        val hasAnyHealthMetric = OverviewMetricId.entries
+            .filter { it.source == TrackerSourceId.HEALTH }
+            .any { it.storageKey in current }
+        if (!hasAnyHealthMetric) {
+            val defaults = OverviewMetricId.entries
+                .filter { it.source == TrackerSourceId.HEALTH && it.defaultEnabled }
+                .map { it.storageKey }
+            settingsRepository.setOverviewEnabledMetrics(current + defaults)
+        }
+    }
+
+    val healthPermissionLauncher = rememberLauncherForActivityResult(
+        contract = PermissionController.createRequestPermissionResultContract()
+    ) {
+        scope.launch {
+            overviewSyncBusy = true
+            val result = runCatching {
+                HealthConnectSync.sync(context, companionRepository)
+            }.getOrNull()
+            overviewSyncBusy = false
+            val swedish = AppLanguage.isSwedish(settingsRepository.current().language)
+            if (result != null) {
+                healthConnectStatus = result.status
+                if (result.status.hasAnyReadPermission) {
+                    ensureDefaultHealthMetricsEnabled()
+                    val days = result.snapshot?.activeDaysCount ?: 0
+                    val msg = if (swedish) {
+                        "Health Connect: $days dagar inlästa"
+                    } else {
+                        "Health Connect: $days days synced"
+                    }
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                } else {
+                    val msg = if (swedish) {
+                        "Inga Health Connect-behörigheter godkändes."
+                    } else {
+                        "No Health Connect permissions were granted."
+                    }
+                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    val connectHealthConnect: () -> Unit = {
+        when (HealthConnectSync.availability(context)) {
+            HealthConnectAvailability.AVAILABLE -> {
+                if (healthConnectStatus.hasAllMetricPermissions && healthConnectStatus.hasHistoryPermission) {
+                    HealthConnectSync.openHealthConnectSettings(context)
+                } else {
+                    runCatching {
+                        healthPermissionLauncher.launch(HealthConnectSync.allRequestedPermissions)
+                    }.onFailure {
+                        HealthConnectSync.openHealthConnectSettings(context)
+                    }
+                }
+            }
+            HealthConnectAvailability.UPDATE_REQUIRED -> {
+                HealthConnectSync.openHealthConnectStorePage(context)
+            }
+            HealthConnectAvailability.UNAVAILABLE -> {
+                val swedish = AppLanguage.isSwedish(settingsRepository.current().language)
+                val msg = if (swedish) {
+                    "Health Connect stöds inte på den här enheten."
+                } else {
+                    "Health Connect is not available on this device."
+                }
+                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    LaunchedEffect(resumeTick, liveRefresh, settings.sauceTrackerEnabled) {
+        LiveCompanionSync.syncAll(context, companionRepository, includeSauce = settings.sauceTrackerEnabled)
+        val healthResult = runCatching {
+            HealthConnectSync.sync(context, companionRepository)
+        }.getOrNull()
+        if (healthResult != null) {
+            healthConnectStatus = healthResult.status
+            if (healthResult.status.hasAnyReadPermission) {
+                ensureDefaultHealthMetricsEnabled()
+            }
+        }
+    }
+
+    LaunchedEffect(resumeTick, settings.overviewBackupTreeUri) {
+        val treeStr = settings.overviewBackupTreeUri ?: return@LaunchedEffect
+        runCatching { Uri.parse(treeStr) }.getOrNull()?.let { uri ->
+            syncFolderUri(uri, showToast = false)
         }
     }
 
@@ -402,6 +611,19 @@ private fun TrackerHubApp(
                             settingsRepository.setLanguage(lang)
                             CounterWidgetProvider.updateAllWidgets(context)
                         },
+                        onSauceTrackerEnabledChange = settingsRepository::setSauceTrackerEnabled,
+                        onDriveRestore = backupViewModel::inspectDriveRestorePayload,
+                        onRestoreLocalBackup = backupViewModel::inspectLocalBackupFile,
+                        onChooseLocalBackupFolder = { localBackupFolderLauncher.launch(null) },
+                        onDisableLocalBackupFolder = {
+                            TrackerHubBackupStore(context).folder = null
+                            val swedish = AppLanguage.isSwedish(settingsRepository.current().language)
+                            Toast.makeText(
+                                context,
+                                if (swedish) "Extern backupmapp bortkopplad." else "External backup folder unlinked.",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        },
                         onExportBackup = launchExport,
                         onImportBackup = launchImport,
                         onOpenCountersTab = {
@@ -446,12 +668,71 @@ private fun TrackerHubApp(
                             HorizontalPager(
                                 state = pagerState,
                                 userScrollEnabled = false,
-                                beyondBoundsPageCount = 1,
+                                beyondBoundsPageCount = 2,
                                 pageSpacing = 14.dp,
                                 modifier = Modifier.fillMaxSize()
                             ) { page ->
                                 when (HubContentTab.entries[page]) {
-                                    HubContentTab.APPS -> TrackerHubScreen(resumeTick = resumeTick)
+                                    HubContentTab.OVERVIEW -> OverviewTabScreen(
+                                        counterRepository = repository,
+                                        companionRepository = companionRepository,
+                                        settings = settings,
+                                        resumeTick = resumeTick,
+                                        syncBusy = overviewSyncBusy,
+                                        healthConnectStatus = healthConnectStatus,
+                                        onConnectHealthConnect = connectHealthConnect,
+                                        onEnabledMetricsChange = settingsRepository::setOverviewEnabledMetrics,
+                                        onPinnedCountersChange = settingsRepository::setOverviewPinnedCounterIds,
+                                        onSavedRelationsChange = settingsRepository::setOverviewSavedRelations,
+                                        onRelationWindowChange = settingsRepository::setOverviewRelationWindow,
+                                        onImportCompanionBackup = launchCompanionImport,
+                                        onPickBackupFolder = { backupFolderLauncher.launch(null) },
+                                        onRefreshLive = { liveRefresh += 1 },
+                                        onSyncBackupFolder = {
+                                            settings.overviewBackupTreeUri?.let { treeStr ->
+                                                runCatching { Uri.parse(treeStr) }.getOrNull()?.let { uri ->
+                                                    syncFolderUri(uri, showToast = true)
+                                                }
+                                            }
+                                        },
+                                        onRemoveCompanionSource = { source ->
+                                            scope.launch(Dispatchers.IO) {
+                                                companionRepository.removeSource(source)
+                                            }
+                                        },
+                                        onOpenSourceApp = { source ->
+                                            if (source == TrackerSourceId.COUNTERS) {
+                                                selectedTabName = HubContentTab.COUNTERS.name
+                                            } else if (source == TrackerSourceId.HEALTH) {
+                                                if (healthConnectStatus.hasAnyReadPermission) {
+                                                    HealthConnectSync.openHealthConnectSettings(context)
+                                                } else {
+                                                    connectHealthConnect()
+                                                }
+                                            } else {
+                                                val appMatch = trackerApps.firstOrNull { app ->
+                                                    when (source) {
+                                                        TrackerSourceId.SAUCE -> app.shortName == "Sauce"
+                                                        TrackerSourceId.STOCK -> app.shortName == "Stock"
+                                                        TrackerSourceId.BOOK -> app.shortName == "Book"
+                                                        TrackerSourceId.MAP -> app.shortName == "Map"
+                                                        TrackerSourceId.CAFFEINE -> app.shortName == "Caffeine"
+                                                        TrackerSourceId.COUNTERS,
+                                                        TrackerSourceId.HEALTH -> false
+                                                    }
+                                                }
+                                                if (appMatch != null) openOrInstall(context, appMatch)
+                                            }
+                                        },
+                                        onOpenCounter = { counterId ->
+                                            selectedTabName = HubContentTab.COUNTERS.name
+                                            selectedCounterId = counterId
+                                        }
+                                    )
+                                    HubContentTab.APPS -> TrackerHubScreen(
+                                        resumeTick = resumeTick,
+                                        sauceTrackerEnabled = settings.sauceTrackerEnabled
+                                    )
                                     HubContentTab.COUNTERS -> CountersTabScreen(
                                         repository = repository,
                                         resumeTick = resumeTick,
@@ -471,13 +752,14 @@ private fun TrackerHubApp(
                                     onDragStart = { navigationDragStart = pagerState.currentPage },
                                     onDrag = { delta -> pagerState.dispatchRawDelta(-delta) },
                                     onDragEnd = { velocity ->
+                                        val lastPage = HubContentTab.entries.lastIndex
                                         val position = pagerState.currentPage + pagerState.currentPageOffsetFraction
                                         val target = when {
-                                            velocity < -350f -> 1
-                                            velocity > 350f -> 0
-                                            position - navigationDragStart >= 0.12f -> 1
-                                            position - navigationDragStart <= -0.12f -> 0
-                                            else -> navigationDragStart
+                                            velocity < -350f -> (navigationDragStart + 1).coerceAtMost(lastPage)
+                                            velocity > 350f -> (navigationDragStart - 1).coerceAtLeast(0)
+                                            position - navigationDragStart >= 0.12f -> ceil(position.toDouble()).toInt().coerceIn(0, lastPage)
+                                            position - navigationDragStart <= -0.12f -> floor(position.toDouble()).toInt().coerceIn(0, lastPage)
+                                            else -> position.roundToInt().coerceIn(0, lastPage)
                                         }
                                         selectedTabName = HubContentTab.entries[target].name
                                         scope.launch { pagerState.animateScrollToPage(target) }
@@ -513,20 +795,26 @@ private fun TrackerHubApp(
 }
 
 @Composable
-private fun TrackerHubScreen(resumeTick: Int) {
+private fun TrackerHubScreen(
+    resumeTick: Int,
+    sauceTrackerEnabled: Boolean
+) {
     val context = LocalContext.current
-    var selectedIndex by rememberSaveable { mutableIntStateOf(-1) }
-    val installedVersions = remember(resumeTick) {
-        trackerApps.associateWith { app -> context.findInstalledVersion(app) }
+    val visibleApps = remember(sauceTrackerEnabled) {
+        if (sauceTrackerEnabled) trackerApps else trackerApps.filter { it.shortName != "Sauce" }
     }
-    val installStates = remember(resumeTick) {
-        trackerApps.associateWith { app -> context.findLaunchIntent(app) != null }
+    var selectedIndex by rememberSaveable(sauceTrackerEnabled) { mutableIntStateOf(-1) }
+    val installedVersions = remember(resumeTick, visibleApps) {
+        visibleApps.associateWith { app -> context.findInstalledVersion(app) }
+    }
+    val installStates = remember(resumeTick, visibleApps) {
+        visibleApps.associateWith { app -> context.findLaunchIntent(app) != null }
     }
     var latestReleases by remember { mutableStateOf<Map<String, AppReleaseInfo>>(emptyMap()) }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(visibleApps) {
         val fetched = coroutineScope {
-            trackerApps
+            visibleApps
                 .filter { it.githubUrl != null }
                 .map { app ->
                     async {
@@ -551,7 +839,7 @@ private fun TrackerHubScreen(resumeTick: Int) {
             Spacer(modifier = Modifier.height(6.dp))
         }
 
-        trackerApps.forEachIndexed { index, app ->
+        visibleApps.forEachIndexed { index, app ->
             item(key = app.name) {
                 val installed = installStates[app] == true
                 val installedVersion = installedVersions[app]
@@ -766,8 +1054,9 @@ private fun openOrInstall(context: Context, app: TrackerAppInfo) {
 }
 
 private fun Context.hasBundledApk(app: TrackerAppInfo): Boolean {
+    val assetName = app.assetName ?: return false
     return runCatching {
-        assets.open(app.assetName).use { true }
+        assets.open(assetName).use { true }
     }.getOrDefault(false)
 }
 
@@ -837,7 +1126,7 @@ private fun Context.findInstalledVersion(app: TrackerAppInfo): String? {
 private fun Context.extractApk(app: TrackerAppInfo): File {
     val targetDir = File(cacheDir, "tracker-apks").also { it.mkdirs() }
     val target = File(targetDir, app.fileName)
-    assets.open(app.assetName).use { input ->
+    assets.open(requireNotNull(app.assetName)).use { input ->
         target.outputStream().use { output ->
             input.copyTo(output)
         }
