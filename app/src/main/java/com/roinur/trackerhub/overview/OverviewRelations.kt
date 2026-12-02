@@ -47,8 +47,26 @@ fun evaluateSavedRelation(
     val second = optionsByKey[spec.secondKey] ?: return null
     val cutoff = window.days?.let { today.minusDays((it - 1).toLong()) }
 
-    val rawX = filterSeries(first.valuesByDate, cutoff, today)
-    val rawY = filterSeries(second.valuesByDate, cutoff, today)
+    // Sleep timing (bedtime/wake time) is stored on the wake-up morning, while daytime intake/activity
+    // (such as caffeine, reading, steps, counters) happens on the evening before that sleep night.
+    // Shift bedtime/wake time back by 1 day when paired with a daytime metric so Tuesday's caffeine
+    // aligns with Tuesday night's bedtime (ending Wednesday morning).
+    val shiftFirstToSleepNight = isSleepTimingMetric(first.metricId) && !isOvernightHealthMetric(second.metricId)
+    val shiftSecondToSleepNight = isSleepTimingMetric(second.metricId) && !isOvernightHealthMetric(first.metricId)
+
+    val alignedFirst = if (shiftFirstToSleepNight) {
+        first.valuesByDate.entries.associate { (d, v) -> d.minusDays(1) to v }
+    } else {
+        first.valuesByDate
+    }
+    val alignedSecond = if (shiftSecondToSleepNight) {
+        second.valuesByDate.entries.associate { (d, v) -> d.minusDays(1) to v }
+    } else {
+        second.valuesByDate
+    }
+
+    val rawX = filterSeries(alignedFirst, cutoff, today)
+    val rawY = filterSeries(alignedSecond, cutoff, today)
     var evalX = rawX
     var evalY = rawY
     var (sharedDays, r) = pearsonCorrelation(evalX, evalY)
@@ -64,7 +82,7 @@ fun evaluateSavedRelation(
             val xConstant = shared.isEmpty() || shared.map { rawX.getValue(it) }.distinct().size <= 1
             val yConstant = shared.isEmpty() || shared.map { rawY.getValue(it) }.distinct().size <= 1
             when {
-                xConstant && !isBalanceMetric(first.metricId) -> {
+                xConstant && !isNonZeroBasedMetric(first.metricId) -> {
                     val dates = rawY.keys.filter { !it.isBefore(overlapStart) && !it.isAfter(overlapEnd) }
                     val candidateX = dates.associateWith { rawX[it] ?: 0.0 }
                     val candidateY = dates.associateWith { rawY.getValue(it) }
@@ -76,7 +94,7 @@ fun evaluateSavedRelation(
                         r = candR
                     }
                 }
-                yConstant && !isBalanceMetric(second.metricId) -> {
+                yConstant && !isNonZeroBasedMetric(second.metricId) -> {
                     val dates = rawX.keys.filter { !it.isBefore(overlapStart) && !it.isAfter(overlapEnd) }
                     val candidateX = dates.associateWith { rawX.getValue(it) }
                     val candidateY = dates.associateWith { rawY[it] ?: 0.0 }
@@ -106,12 +124,30 @@ fun evaluateSavedRelation(
     )
 }
 
+private fun isSleepTimingMetric(metric: OverviewMetricId?): Boolean = when (metric) {
+    OverviewMetricId.HEALTH_BEDTIME,
+    OverviewMetricId.HEALTH_WAKE_TIME -> true
+    else -> false
+}
+
+private fun isOvernightHealthMetric(metric: OverviewMetricId?): Boolean = when (metric) {
+    OverviewMetricId.HEALTH_SLEEP,
+    OverviewMetricId.HEALTH_BEDTIME,
+    OverviewMetricId.HEALTH_WAKE_TIME,
+    OverviewMetricId.HEALTH_HRV,
+    OverviewMetricId.HEALTH_RESTING_HR -> true
+    else -> false
+}
+
 private fun isBalanceMetric(metric: OverviewMetricId?): Boolean = when (metric) {
     OverviewMetricId.STOCK_PORTFOLIO,
     OverviewMetricId.STOCK_FUNDS,
     OverviewMetricId.STOCK_ALL -> true
     else -> false
 }
+
+private fun isNonZeroBasedMetric(metric: OverviewMetricId?): Boolean =
+    isBalanceMetric(metric) || isOvernightHealthMetric(metric) || metric == OverviewMetricId.HEALTH_HEART_RATE
 
 internal fun formatMetricValueWithUnit(
     metric: OverviewMetricId?,
@@ -145,6 +181,8 @@ internal fun formatMetricValueWithUnit(
         OverviewMetricId.SAUCE_BOORU_LIKED -> "${dec(value)} ${if (isSwedish) "gillade" else "liked"}"
         OverviewMetricId.SAUCE_MANGA_PAGES -> "${dec(value)} ${if (isSwedish) "sidor" else "pages"}"
         OverviewMetricId.HEALTH_SLEEP -> formatDurationMinutes(value.roundToInt())
+        OverviewMetricId.HEALTH_BEDTIME,
+        OverviewMetricId.HEALTH_WAKE_TIME -> formatClockMinutes(value.roundToInt())
         OverviewMetricId.HEALTH_HRV -> "${dec(value)} ms"
         OverviewMetricId.HEALTH_RESTING_HR,
         OverviewMetricId.HEALTH_HEART_RATE -> "${value.roundToInt()} bpm"
@@ -156,6 +194,13 @@ internal fun formatMetricValueWithUnit(
         null -> dec(value)
         else -> dec(value)
     }
+}
+
+internal fun formatClockMinutes(minutes: Int): String {
+    val normalized = ((minutes % 1440) + 1440) % 1440
+    val h = normalized / 60
+    val m = normalized % 60
+    return String.format(Locale.US, "%02d:%02d", h, m)
 }
 
 private fun formatDurationMinutes(minutes: Int): String {

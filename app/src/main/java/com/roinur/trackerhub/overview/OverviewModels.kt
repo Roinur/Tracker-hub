@@ -76,6 +76,8 @@ enum class OverviewMetricId(
     MAP_PLACES("map_places", TrackerSourceId.MAP, "Besökta platser", "Places visited", false),
 
     HEALTH_SLEEP("health_sleep", TrackerSourceId.HEALTH, "Sömn", "Sleep", true),
+    HEALTH_BEDTIME("health_bedtime", TrackerSourceId.HEALTH, "Läggdags", "Bedtime", false),
+    HEALTH_WAKE_TIME("health_wake_time", TrackerSourceId.HEALTH, "Uppvaknande", "Wake time", false),
     HEALTH_HRV("health_hrv", TrackerSourceId.HEALTH, "Hjärtvariation (HRV)", "Heart rate variability", true),
     HEALTH_RESTING_HR("health_resting_hr", TrackerSourceId.HEALTH, "Vilopuls", "Resting heart rate", true),
     HEALTH_HEART_RATE("health_heart_rate", TrackerSourceId.HEALTH, "Puls (snitt)", "Heart rate (avg)", false),
@@ -146,7 +148,8 @@ data class OverviewKpiTile(
     val deltaLabel: String? = null,
     val connected: Boolean = true,
     val accentArgb: Long = source.accentArgb,
-    val absoluteDeltaLabel: String? = null
+    val absoluteDeltaLabel: String? = null,
+    val trailingDetail: String? = null
 )
 
 data class OverviewChartReading(

@@ -651,4 +651,69 @@ class OverviewAggregatorTest {
         assertTrue(hidden.activeChartSources.none { it == TrackerSourceId.SAUCE })
         assertTrue(hidden.allRelationOptions.none { it.source == TrackerSourceId.SAUCE })
     }
+
+    @Test
+    fun sleepWindowAppearsOnSleepTileAndCorrelatesCaffeineWithLateBedtime() {
+        val zone = ZoneOffset.UTC
+        val today = LocalDate.of(2026, 12, 2)
+
+        // 8 nights: higher caffeine on day d -> later bedtime that night (crossing midnight from 23:00 to 02:13!)
+        val sleepIntervals = (0L..7L).map { offset ->
+            val wakeDay = today.minusDays(offset)
+            // offset=0 (last night, wake 2 dec): 02:13 -> 11:17 (9h 4m)
+            // older nights gradually earlier: 23:00 -> 07:30
+            val bedShiftMin = (7 - offset) * 27L // 0..189 min past 23:04 -> reaches 02:13 at offset=0
+            val start = wakeDay.minusDays(1).atTime(23, 4).plusMinutes(bedShiftMin).toInstant(zone)
+            val end = if (offset == 0L) {
+                wakeDay.atTime(11, 17).toInstant(zone)
+            } else {
+                start.plusSeconds(8L * 3600L)
+            }
+            HealthSleepInterval(start, end)
+        }
+        val healthSnap = HealthConnectDailyAggregator.buildSnapshot(
+            sleepIntervals = sleepIntervals,
+            zoneId = zone
+        )
+
+        // Caffeine drunk on the evening BEFORE each wakeDay (today.minusDays(offset + 1))
+        val caffeineBuckets = (0L..7L).associate { offset ->
+            val intakeDay = today.minusDays(offset + 1).toString()
+            val mg = 100.0 + (7 - offset) * 45.0 // highest caffeine on Dec 1 -> 02:13 bedtime waking Dec 2
+            intakeDay to CompanionDailyBucket(intakeDay, primaryValue = mg, eventCount = 2)
+        }
+
+        val daySummary = OverviewAggregator.build(
+            counterState = CounterStoreState(),
+            companionSnapshots = mapOf(
+                TrackerSourceId.HEALTH to healthSnap,
+                TrackerSourceId.CAFFEINE to CompanionAppSnapshot(TrackerSourceId.CAFFEINE, 1L, dailyBuckets = caffeineBuckets, isLive = true)
+            ),
+            enabledMetricKeys = setOf(
+                OverviewMetricId.HEALTH_SLEEP.storageKey,
+                OverviewMetricId.CAFFEINE_MG.storageKey
+            ),
+            pinnedCounterIds = emptySet(),
+            period = OverviewPeriod.DAY,
+            anchorDate = today,
+            today = today,
+            isSwedish = true
+        )
+
+        val sleepTile = daySummary.kpiTiles.first { it.id == OverviewMetricId.HEALTH_SLEEP.storageKey }
+        assertEquals("9h 4m", sleepTile.value)
+        assertEquals("02:13–11:17", sleepTile.trailingDetail)
+
+        // Bedtime is available in Relations and aligns Tuesday's caffeine with Tuesday night's bedtime
+        val optionsByKey = daySummary.allRelationOptions.associateBy { it.key }
+        assertTrue(OverviewMetricId.HEALTH_BEDTIME.storageKey in optionsByKey)
+        assertTrue(OverviewMetricId.HEALTH_WAKE_TIME.storageKey in optionsByKey)
+
+        val spec = SavedRelationSpec(OverviewMetricId.CAFFEINE_MG.storageKey, OverviewMetricId.HEALTH_BEDTIME.storageKey)
+        val eval = evaluateSavedRelation(spec, optionsByKey, RelationWindow.DAYS_30, today, isSwedish = true)!!
+        assertEquals(8, eval.sharedDays)
+        assertEquals(1.0, eval.coefficient!!, 0.0001)
+        assertNotNull(eval.comparisonSummary)
+        assertTrue(eval.comparisonSummary!!.contains(":"))
+    }
 }

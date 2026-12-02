@@ -396,10 +396,17 @@ object OverviewAggregator {
                 OverviewMetricId.SAUCE_MANGA_PAGES,
                 OverviewMetricId.STOCK_PORTFOLIO, OverviewMetricId.STOCK_FUNDS, OverviewMetricId.STOCK_ALL,
                 OverviewMetricId.MAP_WALK, OverviewMetricId.MAP_BIKE, OverviewMetricId.MAP_CAR,
-                OverviewMetricId.HEALTH_SLEEP, OverviewMetricId.HEALTH_HRV,
-                OverviewMetricId.HEALTH_RESTING_HR, OverviewMetricId.HEALTH_HEART_RATE,
+                OverviewMetricId.HEALTH_SLEEP, OverviewMetricId.HEALTH_BEDTIME, OverviewMetricId.HEALTH_WAKE_TIME,
+                OverviewMetricId.HEALTH_HRV, OverviewMetricId.HEALTH_RESTING_HR, OverviewMetricId.HEALTH_HEART_RATE,
                 OverviewMetricId.HEALTH_STEPS, OverviewMetricId.HEALTH_ACTIVE_CALORIES ->
-                    buildExtendedTile(metric, relationSeries[metric].orEmpty(), window, isSwedish)
+                    buildExtendedTile(
+                        metric = metric,
+                        series = relationSeries[metric].orEmpty(),
+                        window = window,
+                        isSwedish = isSwedish,
+                        bedtimeSeries = if (metric == OverviewMetricId.HEALTH_SLEEP) relationSeries[OverviewMetricId.HEALTH_BEDTIME] else null,
+                        wakeTimeSeries = if (metric == OverviewMetricId.HEALTH_SLEEP) relationSeries[OverviewMetricId.HEALTH_WAKE_TIME] else null
+                    )
 
                 OverviewMetricId.MAP_DISTANCE -> buildCompanionTile(
                     metric = metric,
@@ -847,6 +854,8 @@ object OverviewAggregator {
     private val stockValues = setOf(OverviewMetricId.STOCK_PORTFOLIO, OverviewMetricId.STOCK_FUNDS, OverviewMetricId.STOCK_ALL)
     private val healthAverageMetrics = setOf(
         OverviewMetricId.HEALTH_SLEEP,
+        OverviewMetricId.HEALTH_BEDTIME,
+        OverviewMetricId.HEALTH_WAKE_TIME,
         OverviewMetricId.HEALTH_HRV,
         OverviewMetricId.HEALTH_RESTING_HR,
         OverviewMetricId.HEALTH_HEART_RATE
@@ -865,30 +874,45 @@ object OverviewAggregator {
         metric: OverviewMetricId,
         series: Map<LocalDate, Double>,
         window: PeriodWindow,
-        isSwedish: Boolean
+        isSwedish: Boolean,
+        bedtimeSeries: Map<LocalDate, Double>? = null,
+        wakeTimeSeries: Map<LocalDate, Double>? = null
     ): OverviewKpiTile {
         if (series.isEmpty()) return disconnectedTile(metric, isSwedish)
         val valuation = metric in stockValues
         val averaged = metric in healthAverageMetrics
-        fun periodValue(start: LocalDate?, end: LocalDate?): Double? {
-            val values = series.filterKeys { inWindow(it, start, end) }
+        val clockTime = metric == OverviewMetricId.HEALTH_BEDTIME || metric == OverviewMetricId.HEALTH_WAKE_TIME
+        fun periodValue(sourceSeries: Map<LocalDate, Double>, start: LocalDate?, end: LocalDate?): Double? {
+            val values = sourceSeries.filterKeys { inWindow(it, start, end) }
             return when {
                 valuation -> values.maxByOrNull { it.key }?.value
                 averaged -> values.values.filter { it > 0.0 }.takeIf { it.isNotEmpty() }?.average()
                 else -> values.values.sum()
             }
         }
-        val current = periodValue(window.start, window.end)
-        val previous = if (window.prevStart != null) periodValue(window.prevStart, window.prevEnd) else null
+        val current = periodValue(series, window.start, window.end)
+        val previous = if (window.prevStart != null) periodValue(series, window.prevStart, window.prevEnd) else null
         fun formatted(value: Double): String = when {
             valuation -> "${formatDecimal(value)} SEK"
             metric in mapModes -> "${formatDecimal(value)} km"
             metric == OverviewMetricId.SAUCE_MANGA_PAGES -> "${formatInt(value.roundToInt())} ${if (isSwedish) "sidor" else "pages"}"
             metric == OverviewMetricId.HEALTH_SLEEP -> formatMinutes(value.roundToInt())
+            clockTime -> formatClockMinutes(value.roundToInt())
             metric == OverviewMetricId.HEALTH_HRV -> "${formatDecimal(value)} ms"
             metric == OverviewMetricId.HEALTH_RESTING_HR || metric == OverviewMetricId.HEALTH_HEART_RATE -> "${value.roundToInt()} bpm"
             metric == OverviewMetricId.HEALTH_ACTIVE_CALORIES -> "${formatInt(value.roundToInt())} kcal"
             else -> formatInt(value.roundToInt())
+        }
+        val sleepRangeDetail = if (metric == OverviewMetricId.HEALTH_SLEEP && current != null) {
+            val avgBed = bedtimeSeries?.let { periodValue(it, window.start, window.end) }
+            val avgWake = wakeTimeSeries?.let { periodValue(it, window.start, window.end) }
+            if (avgBed != null && avgWake != null) {
+                "${formatClockMinutes(avgBed.roundToInt())}–${formatClockMinutes(avgWake.roundToInt())}"
+            } else {
+                null
+            }
+        } else {
+            null
         }
         return OverviewKpiTile(
             id = metric.storageKey, source = metric.source, label = metric.label(isSwedish),
@@ -899,13 +923,24 @@ object OverviewAggregator {
                 metric == OverviewMetricId.SAUCE_BOORU_LIKED -> if (isSwedish) "Gillade i perioden" else "Liked in period"
                 metric == OverviewMetricId.SAUCE_MANGA_PAGES -> if (isSwedish) "Lästa mangasidor" else "Manga pages read"
                 metric == OverviewMetricId.HEALTH_SLEEP -> if (isSwedish) "Snitt per natt" else "Avg per night"
+                metric == OverviewMetricId.HEALTH_BEDTIME -> if (isSwedish) "Snitt läggdags" else "Avg bedtime"
+                metric == OverviewMetricId.HEALTH_WAKE_TIME -> if (isSwedish) "Snitt uppvaknande" else "Avg wake time"
                 metric in healthAverageMetrics -> if (isSwedish) "Snitt i perioden" else "Period average"
                 metric == OverviewMetricId.HEALTH_STEPS -> if (isSwedish) "Steg i perioden" else "Steps in period"
                 metric == OverviewMetricId.HEALTH_ACTIVE_CALORIES -> if (isSwedish) "Aktiva kalorier" else "Active calories"
                 else -> if (isSwedish) "Importerade i perioden" else "Imported in period"
             },
-            deltaLabel = if (current != null && previous != null) formatDelta(current, previous, true) else null,
-            absoluteDeltaLabel = if (current != null && previous != null) signedDifference(current - previous, ::formatted) else null
+            deltaLabel = if (current != null && previous != null && !clockTime) formatDelta(current, previous, true) else null,
+            absoluteDeltaLabel = if (current != null && previous != null) {
+                if (clockTime) {
+                    signedDifference(current - previous) { formatMinutes(it.roundToInt()) }
+                } else {
+                    signedDifference(current - previous, ::formatted)
+                }
+            } else {
+                null
+            },
+            trailingDetail = sleepRangeDetail
         )
     }
 

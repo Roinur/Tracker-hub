@@ -36,14 +36,21 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DatePicker
+import androidx.compose.material3.DatePickerDialog
+import androidx.compose.material3.DisplayMode
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.SelectableDates
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -86,11 +93,13 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun OverviewTabScreen(
     counterRepository: CounterRepository,
@@ -123,6 +132,7 @@ fun OverviewTabScreen(
     var showSources by rememberSaveable { mutableStateOf(false) }
     var showInsights by rememberSaveable { mutableStateOf(false) }
     var showAddRelation by rememberSaveable { mutableStateOf(false) }
+    var showDayPicker by rememberSaveable { mutableStateOf(false) }
     var showPercent by rememberSaveable { mutableStateOf(true) }
     var showRecap by rememberSaveable { mutableStateOf(false) }
     var recapBusy by remember { mutableStateOf(false) }
@@ -243,6 +253,8 @@ fun OverviewTabScreen(
                     label = summary.periodLabel,
                     canStepForward = summary.canStepForward,
                     isCurrentPeriod = summary.isCurrentPeriod,
+                    canPickDate = period == OverviewPeriod.DAY,
+                    onPickDate = { showDayPicker = true },
                     onPrevious = {
                         anchorEpochDay = OverviewAggregator.stepAnchor(period, anchorDate, -1, today).toEpochDay()
                     },
@@ -332,7 +344,9 @@ fun OverviewTabScreen(
                     val deltaText = if (showPercent) tile.deltaLabel else tile.absoluteDeltaLabel
                     val neutralDelta = tile.source == TrackerSourceId.CAFFEINE ||
                         tile.id == OverviewMetricId.HEALTH_RESTING_HR.storageKey ||
-                        tile.id == OverviewMetricId.HEALTH_HEART_RATE.storageKey
+                        tile.id == OverviewMetricId.HEALTH_HEART_RATE.storageKey ||
+                        tile.id == OverviewMetricId.HEALTH_BEDTIME.storageKey ||
+                        tile.id == OverviewMetricId.HEALTH_WAKE_TIME.storageKey
                     val deltaColor = when {
                         deltaText.isNullOrBlank() || neutralDelta ->
                             MaterialTheme.colorScheme.onSurfaceVariant
@@ -353,13 +367,20 @@ fun OverviewTabScreen(
                             }
                             .padding(vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Text(tile.label, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
                         deltaText?.let {
                             Text(it, style = MaterialTheme.typography.labelMedium, color = deltaColor)
                         }
                         Text(tile.value, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                        tile.trailingDetail?.let { detail ->
+                            Text(
+                                text = detail,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
                 }
@@ -479,6 +500,65 @@ fun OverviewTabScreen(
                 showCustomizeDialog = false
             }
         )
+    }
+
+    if (showDayPicker) {
+        val initialMillis = remember(anchorDate) {
+            anchorDate.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
+        }
+        val todayUtcMillis = remember(today) {
+            today.plusDays(1).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli() - 1L
+        }
+        val datePickerState = rememberDatePickerState(
+            initialSelectedDateMillis = initialMillis,
+            selectableDates = object : SelectableDates {
+                override fun isSelectableDate(utcTimeMillis: Long): Boolean = utcTimeMillis <= todayUtcMillis
+                override fun isSelectableYear(year: Int): Boolean = year <= today.year
+            }
+        )
+        LaunchedEffect(datePickerState.selectedDateMillis, datePickerState.displayMode) {
+            val pickedMillis = datePickerState.selectedDateMillis ?: return@LaunchedEffect
+            if (datePickerState.displayMode == DisplayMode.Picker && pickedMillis != initialMillis) {
+                val pickedDate = Instant.ofEpochMilli(pickedMillis).atZone(ZoneOffset.UTC).toLocalDate()
+                anchorEpochDay = if (pickedDate.isAfter(today)) today.toEpochDay() else pickedDate.toEpochDay()
+                showDayPicker = false
+            }
+        }
+        DatePickerDialog(
+            onDismissRequest = { showDayPicker = false },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        datePickerState.selectedDateMillis?.let { millis ->
+                            val pickedDate = Instant.ofEpochMilli(millis).atZone(ZoneOffset.UTC).toLocalDate()
+                            anchorEpochDay = if (pickedDate.isAfter(today)) today.toEpochDay() else pickedDate.toEpochDay()
+                        }
+                        showDayPicker = false
+                    }
+                ) {
+                    Text(tr("Välj", "Select"))
+                }
+            },
+            dismissButton = {
+                Row {
+                    if (anchorDate != today) {
+                        TextButton(
+                            onClick = {
+                                anchorEpochDay = today.toEpochDay()
+                                showDayPicker = false
+                            }
+                        ) {
+                            Text(tr("Idag", "Today"))
+                        }
+                    }
+                    TextButton(onClick = { showDayPicker = false }) {
+                        Text(tr("Avbryt", "Cancel"))
+                    }
+                }
+            }
+        ) {
+            DatePicker(state = datePickerState)
+        }
     }
 }
 
@@ -842,6 +922,8 @@ private fun OverviewDateNavigator(
     label: String,
     canStepForward: Boolean,
     isCurrentPeriod: Boolean,
+    canPickDate: Boolean = false,
+    onPickDate: () -> Unit = {},
     onPrevious: () -> Unit,
     onNext: () -> Unit,
     onJumpToday: () -> Unit
@@ -860,13 +942,50 @@ private fun OverviewDateNavigator(
             horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            if (canPickDate) {
+                val pickDesc = tr("Välj datum", "Pick date")
+                val chevronTint = MaterialTheme.colorScheme.onSurfaceVariant
+                Surface(
+                    onClick = onPickDate,
+                    shape = RoundedCornerShape(999.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    modifier = Modifier.semantics { contentDescription = pickDesc }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Canvas(Modifier.size(10.dp)) {
+                            val chevron = Path().apply {
+                                moveTo(1.5.dp.toPx(), 3.dp.toPx())
+                                lineTo(center.x, 7.dp.toPx())
+                                lineTo(size.width - 1.5.dp.toPx(), 3.dp.toPx())
+                            }
+                            drawPath(
+                                chevron,
+                                chevronTint,
+                                style = Stroke(1.6.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                            )
+                        }
+                    }
+                }
+            } else {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
             if (!isCurrentPeriod) {
                 Spacer(modifier = Modifier.width(8.dp))
                 Surface(

@@ -54,6 +54,11 @@ data class HealthConnectSyncResult(
 )
 
 data class HealthSleepInterval(val start: Instant, val end: Instant)
+data class HealthDailySleep(
+    val totalMinutes: Double,
+    val bedtimeMinutes: Double,
+    val wakeMinutes: Double
+)
 data class HealthTimedSample(val time: Instant, val value: Double)
 
 /**
@@ -61,6 +66,8 @@ data class HealthTimedSample(val time: Instant, val value: Double)
  *
  * - Sleep intervals are merged to avoid double-counting overlapping wearable/phone records and
  *   attributed to the wake-up calendar date (`end.atZone(zoneId).toLocalDate()`).
+ * - Bedtime is noon-anchored (12:00..35:59 -> 720..2159 min) so later nights always sort higher
+ *   across midnight for both averaging and correlation analysis (e.g. caffeine vs. late bedtime).
  * - HRV (RMSSD ms), Resting HR (bpm), and Average HR (bpm) are averaged per day.
  * - Steps and Active Calories (kcal) are summed per day.
  */
@@ -78,7 +85,7 @@ object HealthConnectDailyAggregator {
         zoneId: ZoneId = ZoneId.systemDefault(),
         nowMillis: Long = System.currentTimeMillis()
     ): CompanionAppSnapshot {
-        val sleepMinutesByDate = computeSleepMinutesByWakeDate(sleepIntervals, zoneId)
+        val sleepByDate = computeSleepByWakeDate(sleepIntervals, zoneId)
         val hrvByDate = computeDailyMean(hrvSamples, zoneId)
         val mergedRestingHr = restingHrByDate.filterValues { it.isFinite() && it > 0.0 }.toMutableMap()
         computeDailyMean(restingHrSamples, zoneId).forEach { (d, v) -> mergedRestingHr.putIfAbsent(d, v) }
@@ -86,7 +93,7 @@ object HealthConnectDailyAggregator {
         computeDailyMean(avgHrSamples, zoneId).forEach { (d, v) -> mergedAvgHr.putIfAbsent(d, v) }
 
         val allDates = sortedSetOf<LocalDate>().apply {
-            addAll(sleepMinutesByDate.keys)
+            addAll(sleepByDate.keys)
             addAll(hrvByDate.keys)
             addAll(mergedRestingHr.keys)
             addAll(mergedAvgHr.keys)
@@ -96,7 +103,7 @@ object HealthConnectDailyAggregator {
 
         val buckets = linkedMapOf<String, CompanionDailyBucket>()
         var trackedMetricTypes = 0
-        if (sleepMinutesByDate.isNotEmpty()) trackedMetricTypes++
+        if (sleepByDate.isNotEmpty()) trackedMetricTypes++
         if (hrvByDate.isNotEmpty()) trackedMetricTypes++
         if (mergedRestingHr.isNotEmpty()) trackedMetricTypes++
         if (mergedAvgHr.isNotEmpty()) trackedMetricTypes++
@@ -105,14 +112,19 @@ object HealthConnectDailyAggregator {
 
         for (date in allDates) {
             val extra = linkedMapOf<OverviewMetricId, Double>()
-            val sleepMin = sleepMinutesByDate[date]?.takeIf { it > 0.0 }
+            val sleep = sleepByDate[date]
+            val sleepMin = sleep?.totalMinutes?.takeIf { it > 0.0 }
             val hrv = hrvByDate[date]?.takeIf { it > 0.0 }
             val restingHr = mergedRestingHr[date]?.takeIf { it > 0.0 }
             val avgHr = mergedAvgHr[date]?.takeIf { it > 0.0 }
             val steps = stepsByDate[date]?.takeIf { it.isFinite() && it > 0.0 }
             val activeKcal = activeCaloriesByDate[date]?.takeIf { it.isFinite() && it > 0.0 }
 
-            if (sleepMin != null) extra[OverviewMetricId.HEALTH_SLEEP] = round1(sleepMin)
+            if (sleepMin != null && sleep != null) {
+                extra[OverviewMetricId.HEALTH_SLEEP] = round1(sleepMin)
+                extra[OverviewMetricId.HEALTH_BEDTIME] = sleep.bedtimeMinutes
+                extra[OverviewMetricId.HEALTH_WAKE_TIME] = sleep.wakeMinutes
+            }
             if (hrv != null) extra[OverviewMetricId.HEALTH_HRV] = round1(hrv)
             if (restingHr != null) extra[OverviewMetricId.HEALTH_RESTING_HR] = round1(restingHr)
             if (avgHr != null) extra[OverviewMetricId.HEALTH_HEART_RATE] = round1(avgHr)
@@ -140,10 +152,10 @@ object HealthConnectDailyAggregator {
         )
     }
 
-    internal fun computeSleepMinutesByWakeDate(
+    internal fun computeSleepByWakeDate(
         intervals: List<HealthSleepInterval>,
         zoneId: ZoneId
-    ): Map<LocalDate, Double> {
+    ): Map<LocalDate, HealthDailySleep> {
         val valid = intervals
             .filter { it.end.isAfter(it.start) }
             .sortedBy { it.start }
@@ -160,16 +172,36 @@ object HealthConnectDailyAggregator {
             }
         }
 
-        val minutesByDate = linkedMapOf<LocalDate, Double>()
+        val sessionsByDate = linkedMapOf<LocalDate, MutableList<Pair<HealthSleepInterval, Double>>>()
         for (session in merged) {
             val minutes = Duration.between(session.start, session.end).toSeconds() / 60.0
             // Ignore micro-glitches (< 5 min) or corrupted multi-day spans (> 24h)
             if (minutes < 5.0 || minutes > 1440.0) continue
             val wakeDate = session.end.atZone(zoneId).toLocalDate()
-            minutesByDate[wakeDate] = (minutesByDate[wakeDate] ?: 0.0) + minutes
+            sessionsByDate.getOrPut(wakeDate) { mutableListOf() }.add(session to minutes)
         }
-        return minutesByDate
+
+        return sessionsByDate.mapValues { (_, sessions) ->
+            val totalMinutes = sessions.sumOf { it.second }
+            val main = sessions.maxBy { it.second }.first
+            val startLocal = main.start.atZone(zoneId).toLocalTime()
+            val endLocal = main.end.atZone(zoneId).toLocalTime()
+            val rawBed = startLocal.hour * 60 + startLocal.minute
+            val bedtimeMinutes = (if (rawBed < 12 * 60) rawBed + 24 * 60 else rawBed).toDouble()
+            val rawWake = endLocal.hour * 60 + endLocal.minute
+            val wakeMinutes = (if (rawWake < 4 * 60) rawWake + 24 * 60 else rawWake).toDouble()
+            HealthDailySleep(
+                totalMinutes = totalMinutes,
+                bedtimeMinutes = bedtimeMinutes,
+                wakeMinutes = wakeMinutes
+            )
+        }
     }
+
+    internal fun computeSleepMinutesByWakeDate(
+        intervals: List<HealthSleepInterval>,
+        zoneId: ZoneId
+    ): Map<LocalDate, Double> = computeSleepByWakeDate(intervals, zoneId).mapValues { it.value.totalMinutes }
 
     internal fun computeDailyMean(
         samples: List<HealthTimedSample>,
